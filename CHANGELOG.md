@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.8] - 2026-12-21
+
+### Fixed
+- **Game artwork now follows the title that is running now.** The daemon
+  no longer reuses the previous game's PS Store cover when the current
+  title has no image yet. Presence parsing accepts the title icon Sony
+  often returns, prefers the title for the console's current platform,
+  and looks up catalog art for that title id.
+- Cover art refreshes while the PS5 is on even when this daemon has no
+  Remote Play session, so HDMI play still updates the widget.
+- `/state` publishes a daemon-local `/cover?title=...` URL. The Remote 3
+  fetches that from the LAN, and the URL changes when the title changes,
+  which is what makes the media widget reload the picture.
+- A failed presence refresh keeps the last title only for a short window,
+  then drops it instead of leaving yesterday's game on screen.
+
 ## [0.5.7] - 2026-05-11
 
 ### Fixed

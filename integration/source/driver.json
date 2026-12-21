@@ -1,6 +1,6 @@
 {
   "driver_id": "uc_intg_ps5_control_sbr",
-  "version": "0.4.8",
+  "version": "0.5.8",
   "min_core_api": "0.22.0",
   "name": {
     "en": "PS5 Control (SBR)",
@@ -16,7 +16,7 @@
     "email": "noreply@example.com"
   },
   "home_page": "https://github.com/sbr-labs/ps5-control-uc",
-  "release_date": "2026-05-08",
+  "release_date": "2026-12-21",
   "setup_data_schema": {
     "title": {
       "en": "PS5 Control setup",

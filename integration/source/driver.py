@@ -251,7 +251,7 @@ class PS5Device:
             },
         )
 
-    async def start_polling(self, interval_s: float = 10.0) -> None:
+    async def start_polling(self, interval_s: float = 4.0) -> None:
         async def _loop():
             while True:
                 try:
