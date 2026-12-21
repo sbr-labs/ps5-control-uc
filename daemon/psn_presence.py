@@ -92,6 +92,11 @@ REFRESH_LEEWAY_S = 120
 # cached result during the cooldown.
 PSN_MIN_FETCH_INTERVAL_S = float(os.environ.get("PSN_MIN_FETCH_INTERVAL_S", "5"))
 
+# If Sony cannot be reached, keep showing the last title only briefly.
+# After this the cache is dropped so the widget does not stay on a game
+# that is no longer running.
+PRESENCE_CACHE_MAX_AGE_S = float(os.environ.get("PRESENCE_CACHE_MAX_AGE_S", "90"))
+
 # Backoff schedule (seconds) when Sony returns 429. Each successive 429
 # advances one rung; first non-429 success resets back to 0.
 BACKOFF_SCHEDULE_S = (30, 60, 120, 300, 300)
@@ -139,6 +144,7 @@ class PsnPresence:
         self._cooldown_until: float = 0.0     # set when Sony 429s us
         self._backoff_step: int = 0            # index into BACKOFF_SCHEDULE_S
         self._cached_presence: dict[str, str] = {}  # last successful result
+        self._cached_presence_at: float = 0.0
 
     # ---------- token lifecycle ----------
 
@@ -170,7 +176,7 @@ class PsnPresence:
 
     # Bump this when the cover-art preference order changes, to force a
     # one-time refetch of cached covers under the new ordering.
-    COVER_CACHE_SCHEMA_VERSION = 2
+    COVER_CACHE_SCHEMA_VERSION = 3
 
     def _load_tokens_from_disk(self) -> bool:
         if not os.path.exists(self.token_path):
@@ -364,10 +370,10 @@ class PsnPresence:
         now = time.time()
         # Honour the active backoff window (set on 429).
         if now < self._cooldown_until:
-            return dict(self._cached_presence)
+            return self._cached_or_empty()
         # Honour the per-call min-interval.
         if (now - self._last_presence_at) < PSN_MIN_FETCH_INTERVAL_S:
-            return dict(self._cached_presence)
+            return self._cached_or_empty()
         self._last_presence_at = now
 
         try:
@@ -375,7 +381,7 @@ class PsnPresence:
             account_id = await self._ensure_account_id(token)
         except Exception as exc:
             log.warning("psn: setup failed: %s", exc)
-            return dict(self._cached_presence)
+            return self._cached_or_empty()
         params = {
             "type": "primary",
             "accountIds": account_id,
@@ -397,29 +403,42 @@ class PsnPresence:
                         log.warning(
                             "psn: rate-limited by Sony — backing off %ss before next fetch "
                             "(serving cached presence in the meantime)", wait_s)
-                        return dict(self._cached_presence)
+                        return self._cached_or_empty()
                     if status != 200:
                         body = await resp.text()
                         log.warning("psn: presence fetch %s: %s", status, body[:200])
-                        return dict(self._cached_presence)
+                        return self._cached_or_empty()
                     # Successful call — reset backoff progression.
                     self._backoff_step = 0
                     data = await resp.json()
         except Exception as exc:
             log.warning("psn: presence request failed: %s", exc)
-            return dict(self._cached_presence)
-        result = _parse_presence(data, self.account_id)
-        # Sony's basicPresences sometimes returns image_url=""; fall back to
-        # the catalog endpoint when we have a title_id but no image. Cached
-        # per title so it's only one extra HTTP call when the title changes.
-        if result.get("app_id") and not result.get("image_url"):
+            return self._cached_or_empty()
+        result = _parse_presence(data, self.account_id or "")
+        # Prefer the catalog banner for the title that is running now.
+        # Presence icons are often missing, or left over from another title,
+        # and the Remote 3 only reloads artwork when the image URL changes.
+        if result.get("app_id"):
             cover = await self._fetch_cover_art(result["app_id"])
             if cover:
                 result["image_url"] = cover
         # Cache the latest successful result so it can be served during
-        # backoff windows / inter-call cooldowns.
+        # backoff windows / inter-call cooldowns. An empty result means
+        # nothing is playing and must replace the previous title.
         self._cached_presence = dict(result)
+        self._cached_presence_at = time.time()
         return result
+
+    def _cached_or_empty(self) -> dict[str, str]:
+        """Return the last successful presence while it is still fresh."""
+        if not self._cached_presence:
+            return {}
+        if (time.time() - self._cached_presence_at) > PRESENCE_CACHE_MAX_AGE_S:
+            log.info("psn: dropping stale presence cache")
+            self._cached_presence = {}
+            self._cached_presence_at = 0.0
+            return {}
+        return dict(self._cached_presence)
 
     async def _fetch_cover_art(self, title_id: str) -> str:
         """Look up cover art for a PSN title via the catalog endpoint.
@@ -490,6 +509,52 @@ class _NoCloseSession:
         return None
 
 
+def _presence_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Accept both the bulk and single-account presence shapes."""
+    presences = data.get("basicPresences")
+    if isinstance(presences, list) and presences:
+        return [p for p in presences if isinstance(p, dict)]
+    single = data.get("basicPresence")
+    if isinstance(single, dict):
+        return [single]
+    return []
+
+
+def _title_entries(presence: dict[str, Any]) -> list[dict[str, Any]]:
+    titles = presence.get("gameTitleInfoList")
+    if isinstance(titles, list):
+        return [t for t in titles if isinstance(t, dict)]
+    single = presence.get("gameTitleInfo")
+    if isinstance(single, dict):
+        return [single]
+    return []
+
+
+def _select_title(titles: list[dict[str, Any]], platform: str) -> Optional[dict[str, Any]]:
+    """Pick the title that matches the console's current platform.
+
+    Sony can leave a previous title at the front of gameTitleInfoList after
+    a game switch. Prefer entries whose format matches the primary platform
+    so the widget follows the game on screen.
+    """
+    if not titles:
+        return None
+    wanted = (platform or "").strip().upper()
+    if wanted:
+        matched = [
+            t for t in titles
+            if str(t.get("format") or "").strip().upper() == wanted
+        ]
+        if matched:
+            return matched[0]
+    return titles[0]
+
+
+def _title_image(title: dict[str, Any]) -> str:
+    """Presence image for a title. Catalog art is applied later when possible."""
+    return str(title.get("conceptIconUrl") or title.get("npTitleIconUrl") or "")
+
+
 def _parse_presence(data: dict[str, Any], account_id: str) -> dict[str, str]:
     """Pull app_name / app_id / image_url out of the presence payload.
 
@@ -497,18 +562,24 @@ def _parse_presence(data: dict[str, Any], account_id: str) -> dict[str, str]:
       {"basicPresences":[{"accountId":"...","primaryPlatformInfo":{...},
                           "gameTitleInfoList":[{"npTitleId":"...","titleName":"...",
                                                 "format":"PS5","launchPlatform":"PS5",
-                                                "conceptIconUrl":"https://..."}]}]}
+                                                "conceptIconUrl":"https://...",
+                                                "npTitleIconUrl":"https://..."}]}]}
     """
-    presences = data.get("basicPresences") or []
+    presences = _presence_entries(data)
     if not presences:
         return {}
     me = next((p for p in presences if str(p.get("accountId") or "") == str(account_id)), presences[0])
-    titles = me.get("gameTitleInfoList") or []
-    if not titles:
+    platform = ""
+    info = me.get("primaryPlatformInfo")
+    if isinstance(info, dict):
+        platform = str(info.get("platform") or "")
+    if not platform:
+        platform = str(me.get("platform") or "")
+    title = _select_title(_title_entries(me), platform)
+    if not title:
         return {}
-    t = titles[0]
     return {
-        "app_name": t.get("titleName") or "",
-        "app_id": t.get("npTitleId") or "",
-        "image_url": t.get("conceptIconUrl") or "",
+        "app_name": title.get("titleName") or "",
+        "app_id": title.get("npTitleId") or "",
+        "image_url": _title_image(title),
     }

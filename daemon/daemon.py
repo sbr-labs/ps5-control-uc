@@ -26,7 +26,9 @@ import logging
 import os
 import signal
 from typing import Optional
+from urllib.parse import quote, urlparse
 
+import aiohttp
 from aiohttp import web
 
 from pyremoteplay import RPDevice
@@ -93,6 +95,16 @@ PSN_PRESENCE_POLL_S = int(os.environ.get("PSN_PRESENCE_POLL_S", "15"))
 PSN_PRESENCE_FAST_POLL_S = int(os.environ.get("PSN_PRESENCE_FAST_POLL_S", "8"))
 PSN_PRESENCE_ACTIVITY_WINDOW_S = int(os.environ.get("PSN_PRESENCE_ACTIVITY_WINDOW_S", "60"))
 PSN_TOKENS_PATH = os.environ.get("PSN_TOKENS_PATH", "/data/psn_tokens.json")
+
+# The Remote 3 fetches MEDIA_IMAGE_URL itself and keeps the previous picture
+# when that download fails. Serve covers from this daemon so the remote only
+# needs the LAN, and key the URL by title id so a game change is a new URL.
+COVER_HOSTS = frozenset({
+    "image.api.playstation.com",
+    "gs2-sec.ww.prod.dl.playstation.net",
+    "gs2.ww.prod.dl.playstation.net",
+})
+COVER_MAX_BYTES = 4 * 1024 * 1024
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -170,6 +182,13 @@ class PS5Controller:
         # near-instant cover-art updates whenever the user is pressing
         # buttons (e.g. game-launch sequence).
         self._psn_wake = asyncio.Event()
+        # Cover art remembered against the title it was fetched for.
+        # device.media_info keeps the previous game's picture after a switch.
+        self._media_cover_title: Optional[str] = None
+        self._media_cover: Optional[str] = None
+        self._cover_lock = asyncio.Lock()
+        # title id -> (source url, image bytes, content type)
+        self._cover_bytes: dict[str, tuple[str, bytes, str]] = {}
 
     def refresh_status(self) -> dict:
         return self.device.get_status() or {}
@@ -198,34 +217,81 @@ class PS5Controller:
 
     @property
     def app_image(self) -> Optional[str]:
-        # PSN cover art (from catalog endpoint) takes priority — works
-        # even without an active Remote Play session.
-        psn = self._psn_presence.get("image_url")
-        if psn:
-            return psn
-        try:
-            mi = self.device.media_info
-            if mi and mi.cover_art:
-                return mi.cover_art
-        except Exception:
-            pass
+        """Cover URL for the title that is running now.
+
+        Never returns art remembered for a different title. The Remote 3
+        keeps showing the previous picture until MEDIA_IMAGE_URL changes,
+        so a stale URL leaves the old game on screen.
+        """
+        title = self.app_id
+        if not title:
+            return None
+        if self._psn_presence.get("app_id") == title:
+            psn = self._psn_presence.get("image_url")
+            if psn:
+                return psn
+        if self._media_cover_title == title and self._media_cover:
+            return self._media_cover
         return None
 
+    def clear_media_info(self) -> None:
+        self._last_media_title = None
+        self._media_cover_title = None
+        self._media_cover = None
+
     async def refresh_media_info(self) -> None:
-        """Look up PS Store cover art for the currently running app/game."""
+        """Look up PS Store cover art for the currently running app/game.
+
+        Safe without a Remote Play session: this is a store lookup from the
+        title id, and it never opens a session, so HDMI play is uninterrupted.
+        """
         app = self.app_name
         title = self.app_id
         if not app or not title:
+            self.clear_media_info()
             return
-        # Only refetch when the title changes
-        if getattr(self, "_last_media_title", None) == title:
+        if self.app_image and self._psn_presence.get("app_id") == title:
+            return
+        if self._media_cover_title == title and self._media_cover:
             return
         try:
             await self.device.async_get_ps_store_data(app, title, region="en/gb")
-            self._last_media_title = title
-            log.info("media_info: %s -> %s", app, self.app_image)
+            cover = None
+            try:
+                mi = self.device.media_info
+                if mi and mi.cover_art:
+                    cover = mi.cover_art
+            except Exception:
+                cover = None
+            if cover:
+                self._media_cover_title = title
+                self._media_cover = cover
+                self._last_media_title = title
+                log.info("media_info: updated cover for current title")
         except Exception as exc:
-            log.debug("media_info fetch failed for %s: %s", title, exc)
+            log.debug("media_info fetch failed: %s", exc)
+
+    async def ensure_cover(self) -> bool:
+        """Download the current title's cover into the local cache."""
+        title = self.app_id or ""
+        source = self.app_image or ""
+        if not title or not source or not cover_url_allowed(source):
+            return False
+        cached = self._cover_bytes.get(title)
+        if cached and cached[0] == source:
+            return True
+        async with self._cover_lock:
+            cached = self._cover_bytes.get(title)
+            if cached and cached[0] == source:
+                return True
+            fetched = await download_cover(source)
+            if not fetched:
+                return False
+            body, content_type = fetched
+            # Keep only the current title so an old cover cannot be served
+            # after the game changes.
+            self._cover_bytes = {title: (source, body, content_type)}
+            return True
 
     @property
     def has_session(self) -> bool:
@@ -388,6 +454,47 @@ class PS5Controller:
             self._rapid_tasks.pop(name, None)
 
 
+def cover_url_allowed(url: str) -> bool:
+    """Allow cover downloads only from PlayStation image hosts."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("https", "http"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in COVER_HOSTS
+
+
+async def download_cover(url: str) -> Optional[tuple[bytes, str]]:
+    """Fetch one cover image. Returns None if the host or payload is unsafe."""
+    if not cover_url_allowed(url):
+        return None
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return None
+                final = str(resp.url)
+                if not cover_url_allowed(final):
+                    return None
+                body = await resp.content.read(COVER_MAX_BYTES + 1)
+                if not body or len(body) > COVER_MAX_BYTES:
+                    return None
+                content_type = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                if not content_type.startswith("image/"):
+                    content_type = "image/jpeg"
+                return body, content_type
+    except Exception as exc:
+        log.debug("cover download failed: %s", exc)
+        return None
+
+
+def local_cover_url(host_hdr: str, title: str) -> str:
+    return f"http://{host_hdr}/cover?title={quote(title, safe='')}"
+
+
 # ---------- HTTP API ----------
 
 VALID_BUTTONS = {
@@ -462,11 +569,16 @@ def make_app(controller: PS5Controller) -> web.Application:
 
     async def handle_state(req: web.Request) -> web.Response:
         controller.refresh_status()
-        image = controller.app_image
-        # Fall back to PS5 home-screen artwork when no app cover is known
-        # but PS5 is on (idle on home screen, or in an app PSN doesn't track).
-        if not image and controller.is_on:
-            host_hdr = req.headers.get("Host", f"{LISTEN_HOST}:{LISTEN_PORT}")
+        host_hdr = req.headers.get("Host", f"{LISTEN_HOST}:{LISTEN_PORT}")
+        image = ""
+        title = controller.app_id or ""
+        if title and await controller.ensure_cover():
+            # Title id is part of the URL so the Remote 3 reloads artwork
+            # when the running game changes.
+            image = local_cover_url(host_hdr, title)
+        elif controller.is_on:
+            # No current cover: show the home image rather than leaving the
+            # previous game's picture on the widget.
             base = HOME_IMAGE_URL_OVERRIDE or f"http://{host_hdr}/home_image"
             # Cache-bust by file mtime so updates to the logo show up next poll
             try:
@@ -478,9 +590,24 @@ def make_app(controller: PS5Controller) -> web.Application:
             "power":     "on" if controller.is_on else "off",
             "session":   controller.has_session,
             "app":       controller.app_name or "",
-            "app_id":    controller.app_id or "",
+            "app_id":    title,
             "image_url": image or "",
         })
+
+    async def handle_cover(req: web.Request) -> web.Response:
+        title = (req.query.get("title") or "").strip()
+        cached = controller._cover_bytes.get(title) if title else None
+        if not cached:
+            if title and title == (controller.app_id or "") and await controller.ensure_cover():
+                cached = controller._cover_bytes.get(title)
+        if not cached:
+            return web.Response(status=404, text="cover not available")
+        _source, body, content_type = cached
+        return web.Response(
+            body=body,
+            content_type=content_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_home_image(req: web.Request) -> web.Response:
         try:
@@ -566,6 +693,7 @@ def make_app(controller: PS5Controller) -> web.Application:
     app.router.add_get("/state",       handle_state)
     app.router.add_get("/health",      handle_health)
     app.router.add_get("/home_image",  handle_home_image)
+    app.router.add_get("/cover",       handle_cover)
     return app
 
 
@@ -589,10 +717,13 @@ async def psn_presence_loop(controller: "PS5Controller", psn: "PsnPresence") -> 
             title = result.get("app_id") or None
             if title != last_title:
                 if title:
-                    log.info("psn_presence: %s (%s)", result.get("app_name"), title)
+                    log.info("psn_presence: current title changed")
                 else:
                     log.info("psn_presence: nothing playing")
+                    controller.clear_media_info()
                 last_title = title
+            if title:
+                await controller.ensure_cover()
         except Exception:
             log.exception("psn_presence_loop error")
         now = asyncio.get_event_loop().time()
@@ -621,13 +752,19 @@ async def keepalive_loop(controller: "PS5Controller") -> None:
             paused = now < controller._pause_until
             controller.refresh_status()
             if controller.is_on:
-                if controller.has_session:
-                    await controller.refresh_media_info()
+                # Title metadata comes from PSN presence (firmware 13+)
+                # and/or DDP. Cover lookup does not need our RP session,
+                # so HDMI DualSense play still updates the widget.
+                await controller.refresh_media_info()
+                await controller.ensure_cover()
             else:
                 # PS5 went to rest — drop the session if any
                 if controller.has_session and not paused:
                     log.info("keepalive: PS5 in rest mode — closing session")
                     await controller.disconnect()
+                controller.clear_media_info()
+                controller._psn_presence = {}
+                controller._cover_bytes = {}
         except Exception:
             log.exception("keepalive error")
         await asyncio.sleep(KEEPALIVE_S)
