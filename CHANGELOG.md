@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.9] - 2026-12-27
+
+### Fixed
+- Cover downloads now read the full image instead of stopping after the first chunk, reject truncated or placeholder covers from the daemon cache, and append a short image fingerprint to the cover URL so Remote 3 reloads when artwork changes.
+- PlayStation status checks no longer block the control service; slow discovery no longer stalls health checks or button presses.
+- A Remote Play connect that never finishes now times out instead of holding the session lock.
+- A Remote Play session that is connected but not ready for buttons is rebuilt before a press is accepted.
+- If the service event loop stops, the process exits so the container restart policy / watchdog can recover cleanly.
+
 ## [0.5.8] - 2026-12-21
 
 ### Fixed

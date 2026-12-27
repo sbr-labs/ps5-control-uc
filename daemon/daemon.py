@@ -21,10 +21,13 @@ Buttons
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import signal
+import threading
+import time
 from typing import Optional
 from urllib.parse import quote, urlparse
 
@@ -165,6 +168,7 @@ class PS5Controller:
         self.profiles = profiles
         self.device = RPDevice(host)
         self._lock = asyncio.Lock()
+        self._status_lock = asyncio.Lock()
         self._last_activity = 0.0
         self._idle_task: Optional[asyncio.Task] = None
         # Rapid-tap state: button -> last_tap_monotonic; loop task per button
@@ -191,7 +195,14 @@ class PS5Controller:
         self._cover_bytes: dict[str, tuple[str, bytes, str]] = {}
 
     def refresh_status(self) -> dict:
+        # pyremoteplay discovery waits up to 3 seconds on the calling thread.
+        # Keep the synchronous form for callers that are already off the loop.
         return self.device.get_status() or {}
+
+    async def refresh_status_async(self) -> dict:
+        """Refresh PlayStation status without blocking the HTTP event loop."""
+        async with self._status_lock:
+            return await asyncio.to_thread(self.refresh_status)
 
     @property
     def is_on(self) -> bool:
@@ -278,14 +289,14 @@ class PS5Controller:
         if not title or not source or not cover_url_allowed(source):
             return False
         cached = self._cover_bytes.get(title)
-        if cached and cached[0] == source:
+        if cached and cached[0] == source and cover_bytes_usable(cached[1]):
             return True
         async with self._cover_lock:
             cached = self._cover_bytes.get(title)
-            if cached and cached[0] == source:
+            if cached and cached[0] == source and cover_bytes_usable(cached[1]):
                 return True
             fetched = await download_cover(source)
-            if not fetched:
+            if not fetched or not cover_bytes_usable(fetched[0]):
                 return False
             body, content_type = fetched
             # Keep only the current title so an old cover cannot be served
@@ -297,15 +308,35 @@ class PS5Controller:
     def has_session(self) -> bool:
         return self.device.connected
 
-    async def ensure_session(self) -> bool:
+    def session_ready(self) -> bool:
+        """True only when the Remote Play session can accept button input.
+
+        `connected` stays true while a session is merely running. Button
+        events are dropped unless the session is ready, and the controller
+        does not raise when that happens.
+        """
+        session = self.device.session
+        controller = self.device.controller
+        return bool(
+            self.device.connected
+            and self.device.ready
+            and controller.running
+            and controller.ready
+            and session is not None
+            and session.is_ready
+        )
+
+    async def ensure_session(self, force: bool = False) -> bool:
         async with self._lock:
             self._last_activity = asyncio.get_event_loop().time()
-            self.refresh_status()
+            await self.refresh_status_async()
             if not self.is_on:
                 log.warning("PS5 not on — can't start session")
                 return False
-            if self.has_session and self.device.controller.running:
+            if not force and self.session_ready():
                 return True
+            if self.has_session or self.device.session is not None:
+                log.info("Remote Play session is not ready for buttons; reconnecting")
 
             try:
                 self.device.disconnect()
@@ -321,7 +352,15 @@ class PS5Controller:
                 log.error("Failed to create session")
                 return False
 
-            ok = await self.device.connect()
+            try:
+                ok = await asyncio.wait_for(self.device.connect(), timeout=15)
+            except asyncio.TimeoutError:
+                log.error("Connect timed out")
+                try:
+                    self.device.disconnect()
+                except Exception:
+                    pass
+                return False
             if not ok:
                 log.error("Failed to connect")
                 return False
@@ -405,6 +444,9 @@ class PS5Controller:
     async def button(self, name: str, action: str = "tap") -> bool:
         if not await self.ensure_session():
             return False
+        if not self.session_ready():
+            log.warning("button %s dropped; Remote Play session is not ready", name)
+            return False
         name = name.upper()
         action = action.lower()
         try:
@@ -429,6 +471,9 @@ class PS5Controller:
             await self.device.controller.async_button(
                 name, action, delay=BUTTON_TAP_DELAY,
             )
+            if not self.session_ready():
+                log.warning("button %s/%s sent while session was not ready", name, action)
+                return False
             return True
         except Exception as exc:
             log.warning("button %s/%s failed: %s", name, action, exc)
@@ -452,6 +497,17 @@ class PS5Controller:
             log.warning("rapid loop %s: %s", name, exc)
         finally:
             self._rapid_tasks.pop(name, None)
+
+
+def cover_bytes_usable(body: bytes) -> bool:
+    """Reject a truncated or placeholder cover so the next fetch can replace it."""
+    if not body:
+        return False
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if body.startswith(b"\xff\xd8"):
+        return len(body) >= 4000 and body.endswith(b"\xff\xd9")
+    return False
 
 
 def cover_url_allowed(url: str) -> bool:
@@ -479,7 +535,10 @@ async def download_cover(url: str) -> Optional[tuple[bytes, str]]:
                 final = str(resp.url)
                 if not cover_url_allowed(final):
                     return None
-                body = await resp.content.read(COVER_MAX_BYTES + 1)
+                # content.read(n) can return only the first chunk. The cover
+                # host sends a large JPEG, and that short read was a truncated
+                # picture. resp.read() waits for the full body.
+                body = await resp.read()
                 if not body or len(body) > COVER_MAX_BYTES:
                     return None
                 content_type = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
@@ -539,7 +598,10 @@ def make_app(controller: PS5Controller) -> web.Application:
         # Wake the PSN presence loop so cover art catches up immediately
         # (e.g. when the user is launching a new game from the home screen).
         controller._psn_wake.set()
-        return web.json_response({"ok": ok, "button": btn, "action": action})
+        return web.json_response(
+            {"ok": ok, "button": btn, "action": action},
+            status=200 if ok else 503,
+        )
 
     async def handle_wakeup(req: web.Request) -> web.Response:
         ok = await controller.wakeup()
@@ -564,11 +626,11 @@ def make_app(controller: PS5Controller) -> web.Application:
 
     async def handle_reconnect(req: web.Request) -> web.Response:
         controller._pause_until = 0
-        ok = await controller.ensure_session()
-        return web.json_response({"ok": ok})
+        ok = await controller.ensure_session(force=True)
+        return web.json_response({"ok": ok, "session": controller.session_ready()})
 
     async def handle_state(req: web.Request) -> web.Response:
-        controller.refresh_status()
+        await controller.refresh_status_async()
         host_hdr = req.headers.get("Host", f"{LISTEN_HOST}:{LISTEN_PORT}")
         image = ""
         title = controller.app_id or ""
@@ -576,6 +638,9 @@ def make_app(controller: PS5Controller) -> web.Application:
             # Title id is part of the URL so the Remote 3 reloads artwork
             # when the running game changes.
             image = local_cover_url(host_hdr, title)
+            cached = controller._cover_bytes.get(title)
+            if cached and cached[1]:
+                image += "&v=" + hashlib.sha256(cached[1]).hexdigest()[:12]
         elif controller.is_on:
             # No current cover: show the home image rather than leaving the
             # previous game's picture on the widget.
@@ -588,7 +653,7 @@ def make_app(controller: PS5Controller) -> web.Application:
             image = f"{base}?v={ver}"
         return web.json_response({
             "power":     "on" if controller.is_on else "off",
-            "session":   controller.has_session,
+            "session":   controller.session_ready(),
             "app":       controller.app_name or "",
             "app_id":    title,
             "image_url": image or "",
@@ -597,10 +662,12 @@ def make_app(controller: PS5Controller) -> web.Application:
     async def handle_cover(req: web.Request) -> web.Response:
         title = (req.query.get("title") or "").strip()
         cached = controller._cover_bytes.get(title) if title else None
+        if cached and not cover_bytes_usable(cached[1]):
+            cached = None
         if not cached:
             if title and title == (controller.app_id or "") and await controller.ensure_cover():
                 cached = controller._cover_bytes.get(title)
-        if not cached:
+        if not cached or not cover_bytes_usable(cached[1]):
             return web.Response(status=404, text="cover not available")
         _source, body, content_type = cached
         return web.Response(
@@ -750,7 +817,7 @@ async def keepalive_loop(controller: "PS5Controller") -> None:
         try:
             now = asyncio.get_event_loop().time()
             paused = now < controller._pause_until
-            controller.refresh_status()
+            await controller.refresh_status_async()
             if controller.is_on:
                 # Title metadata comes from PSN presence (firmware 13+)
                 # and/or DDP. Cover lookup does not need our RP session,
@@ -768,6 +835,31 @@ async def keepalive_loop(controller: "PS5Controller") -> None:
         except Exception:
             log.exception("keepalive error")
         await asyncio.sleep(KEEPALIVE_S)
+
+
+def start_loop_watchdog(loop: asyncio.AbstractEventLoop) -> None:
+    """Exit if the event loop stops running, so Supervisor can restart us.
+
+    A blocked loop cannot answer /health. The watchdog thread does not open a
+    Remote Play session and does not put the PlayStation into standby.
+    """
+    beat = {"at": time.monotonic()}
+
+    def mark() -> None:
+        beat["at"] = time.monotonic()
+        loop.call_later(2.0, mark)
+
+    loop.call_soon(mark)
+
+    def watch() -> None:
+        while True:
+            time.sleep(5.0)
+            stalled = time.monotonic() - beat["at"]
+            if stalled > 25.0:
+                log.error("Event loop stalled for %.0fs; exiting for restart", stalled)
+                os._exit(1)
+
+    threading.Thread(target=watch, name="ps5-loop-watchdog", daemon=True).start()
 
 
 async def amain() -> None:
@@ -796,7 +888,7 @@ async def amain() -> None:
     # establishes session on demand (~10 sec lag for that first press).
     if PREWARM:
         try:
-            controller.refresh_status()
+            await controller.refresh_status_async()
             if controller.is_on:
                 log.info("PS5 already awake at startup — skipping pre-warm "
                          "(would interrupt active DualSense gameplay)")
@@ -827,6 +919,7 @@ async def amain() -> None:
     loop = asyncio.get_event_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
+    start_loop_watchdog(loop)
     await stop.wait()
 
     log.info("Shutting down")
